@@ -1,0 +1,6 @@
+defaults:
+  - base
+
+_target_: gflownet.envs.cplasma.ContinuousPlasma
+
+id: plasma
