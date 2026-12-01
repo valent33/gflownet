@@ -39,22 +39,22 @@ class ContinuousPlasma(GFlowNetEnv):
         beta_params_max: float = 100.0,
         epsilon: float = 1e-6,
         kappa: float = 1e-3,
-        fixed_distr_params: dict = {
-            "beta_weights": 1.0,
-            "beta_alpha": 10.0,
-            "beta_beta": 10.0,
-            "bernoulli_bts_prob": 0.1,
-            "bernoulli_eos_prob": 0.1,
-        },
-        random_distr_params: dict = {
-            "beta_weights": 1.0,
-            "beta_alpha": 10.0,
-            "beta_beta": 10.0,
-            "bernoulli_bts_prob": 0.1,
-            "bernoulli_eos_prob": 0.1,
-        },
+        fixed_distr_params: Optional[dict] = None,
+        random_distr_params: Optional[dict] = None,
         **kwargs,
     ):
+        default_distr_params = {
+            "beta_weights": 1.0,
+            "beta_alpha": 10.0,
+            "beta_beta": 10.0,
+            "bernoulli_bts_prob": 0.1,
+            "bernoulli_eos_prob": 0.1,
+        }
+        if fixed_distr_params is None:
+            fixed_distr_params = default_distr_params.copy()
+        if random_distr_params is None:
+            random_distr_params = default_distr_params.copy()
+
         # Main attributes
         if parameters is not None:
             self.parameters = parameters
