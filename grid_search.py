@@ -53,8 +53,8 @@ SEARCH_GRID = {
     "acquisition":       ["top_k"], #"diverse_top_k"
     "reward_fn_name":    ["reward_peak_new"], # "reward_peak", "reward_latent"
     "seed":              [123, 456, 789],
-    "init_method":       ["random"], # latin_hypercube", "grid", 
-    "gfn_loss":          ["trajectorybalance"] #, "detailedbalance", "flowmatching", "forwardlooking"
+    "init_method":       ["random"], # "latin_hypercube"], # "grid", 
+    "gfn_loss":          ["trajectorybalance"]# "detailedbalance", "flowmatching"] # "forwardlooking"
 }
 
 # (n_init, n_candidates_per_iter, n_iterations)  -> total oracle evals
@@ -66,8 +66,8 @@ BUDGET_COMBOS = [
 # GFN training budget: (batch_size, n_train_steps)
 GFN_BUDGET_COMBOS = [
     (10, 1000),
-    (50, 200),
-    (100, 100),
+    # (50, 200),
+    # (100, 100),
 ]
 
 GFN_DEFAULT_LOSS = "trajectorybalance"

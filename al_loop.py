@@ -55,7 +55,7 @@ VEM_OUTPUT_COLUMNS = ["rugosity", "conductivity", "homogeneity", "reflectivity"]
 class ALConfig:
     # Budget
     n_init: int = 100
-    init_method: str = "latin_hypercube"  # random | latin_hypercube | grid
+    init_method: str = "latin_hypercube" # random | latin_hypercube | grid
     n_iterations: int = 5
     n_candidates_per_iter: int = 10
 
@@ -67,42 +67,42 @@ class ALConfig:
     sampling_strategy: Union[str, list] = field(
         default_factory=lambda: [{"lhs": 10}, {"gflownet": 15}, {"genetic": 5}]
     )  
-    n_candidates: int = 100          # pool drawn before acquisition
+    n_candidates: int = 100 # pool drawn before acquisition
 
     # Acquisition: top_k | diverse_top_k
     acquisition: str = "top_k"
-    diverse_top_k_lambda: float = 0.5  # 1.0=exploit, 0.0=diversity
+    diverse_top_k_lambda: float = 0.5 # 1.0=exploit, 0.0=diversity
 
     # ML model — any key from build_models()
     ml_model_name: str = "XGBoost"
-    # Optional dict of hyperparameters forwarded to model.set_params().
+    # Optional dict of hyperparameters forwarded to model.set_params()
     # Example: {"n_estimators": 500, "learning_rate": 0.1}
     ml_model_kwargs: Optional[dict] = None
     ml_retrain_every: int = 1
 
     # Reward function name (for logging only — pass the fn to run_al_loop)
-    reward_fn_name: str = "reward_peak"  # reward_peak | reward_latent
+    reward_fn_name: str = "reward_peak_new" # reward_peak | reward_latent | reward_peak_new
 
-    # GFlowNet — Hydra config groups under config/gflownet|loss|policy.
-    # `gfn_gflownet` selects config/gflownet/<name>.yaml, the three must stay in sync.
+    # GFlowNet Hydra config groups under config/gflownet|loss|policy
+    # `gfn_gflownet` selects config/gflownet/<name>.yaml, the 3 must stay in sync
     gfn_n_train_steps: int = 500
-    gfn_batch_size: int = 10   # forward trajectories per training step (gflownet)
+    gfn_batch_size: int = 10 # forward trajectories per training step (gflownet)
     gfn_gflownet: str = "trajectorybalance"
     gfn_loss: str = "trajectorybalance"
     gfn_policy: str = "mlp_trajectorybalance"
     proxy_models_path: str = "../Phase1/models/al"
-    proxy_model_name: str = "XGBoost"  # stem used in proxy yaml (proxy.n)
+    proxy_model_name: str = "XGBoost" # stem used in proxy yaml (proxy.n)
 
     # Gaussian Process pool-proposal (sampling_strategy="gp")
-    gp_pool_multiplier: int = 5   # pool size = n_candidates * gp_pool_multiplier
-    gp_kappa: float = 2.0         # UCB exploration weight (mean + kappa * std)
+    gp_pool_multiplier: int = 5 # pool size = n_candidates * gp_pool_multiplier
+    gp_kappa: float = 2.0 # UCB exploration weight (mean + kappa * std)
 
     # Genetic algorithm pool-proposal (sampling_strategy="genetic")
     ga_generations: int = 5
     ga_elite_frac: float = 0.2
     ga_mutation_rate: float = 0.2
 
-    # Output — auto-numbered under output_dir (run_00, run_01, ...)
+    # Output, auto-numbered under output_dir (run_0, run_1, ...)
     output_dir: str = "./al_results"
 
     # Reproducibility
@@ -129,8 +129,8 @@ def _next_run_dir(output_dir: str) -> Path:
 
 
 def _get_env():
-    from space import GFLOWNET_ENV
-    return GFLOWNET_ENV
+    from space import PLASMA_ENV
+    return PLASMA_ENV
 
 
 def _to_scalar(value):
@@ -159,7 +159,7 @@ def _full_dataset_df(
 ) -> pd.DataFrame:
     """
     Combine features, raw VEM (oracle) outputs, reward, and the selection
-    iteration into a single frame.
+    iteration into a single frame for exporting
     """
     df = X_all.reset_index(drop=True).copy()
     if y_all.shape[1] == len(VEM_OUTPUT_COLUMNS):
@@ -204,7 +204,7 @@ def _expand_schedule(sampling_strategy, n_iterations: int) -> list:
 # Acquisition
 # ---------------------------------------------------------------------------
 
-def acquire(candidates: pd.DataFrame, rewards: np.ndarray, k: int,
+def acquire(space, candidates: pd.DataFrame, rewards: np.ndarray, k: int,
             strategy: str, lam: float,
             X_all: pd.DataFrame = None) -> pd.DataFrame:
     if strategy == "top_k":
@@ -225,19 +225,9 @@ def acquire(candidates: pd.DataFrame, rewards: np.ndarray, k: int,
             for col in candidates.columns
         }
 
-        def _encode(df: pd.DataFrame) -> np.ndarray:
-            cols = []
-            for col in candidates.columns:
-                codes = pd.Categorical(
-                    df[col].astype(str), categories=cats_by_col[col]
-                ).codes
-                cols.append(np.clip(codes, 0, None))
-            return np.column_stack(cols)
-
-        X_enc = _encode(candidates)
-        known_enc = _encode(X_all) if X_all is not None else np.empty((0, X_enc.shape[1]))
-        # Normalise with a single shared scale so candidates and X_all compare
-        # on the same axis.
+        X_enc = space.encode_configuration(candidates)
+        known_enc = space.encode_configuration(X_all) if X_all is not None else np.empty((0, X_enc.shape[1]))
+        # Normalise with a single shared scale so candidates and X_all compare on the same axis
         colmax = X_enc.max(axis=0)
         if known_enc.size:
             colmax = np.maximum(colmax, known_enc.max(axis=0))
@@ -261,6 +251,7 @@ def acquire(candidates: pd.DataFrame, rewards: np.ndarray, k: int,
             remaining.remove(best)
         return candidates.iloc[selected].reset_index(drop=True)
     else:
+        # put another acquisition function here
         raise ValueError(f"Unknown acquisition: {strategy}")
 
 
@@ -303,7 +294,7 @@ def gp_propose(config: ALConfig, space: Space, X_all: pd.DataFrame, y_all: np.nd
 
     pool_feat = x_pipeline.transform(pool)
     mu, sigma = gp.predict(pool_feat, return_std=True)
-    ucb = mu + config.gp_kappa * sigma  # exploration-aware acquisition score
+    ucb = mu + config.gp_kappa * sigma # exploration-aware acquisition score
 
     top_idx = np.argsort(ucb)[::-1][:config.n_candidates]
     return pool.iloc[top_idx].reset_index(drop=True)
@@ -322,8 +313,7 @@ def genetic_propose(config: ALConfig, space: Space, X_all: pd.DataFrame, y_all: 
     random individuals for diversity.
     """
     rng = np.random.default_rng(seed)
-    # n_population lets post-training sampling scale the evolution beyond the
-    # loop's n_candidates pool (defaults to the loop behaviour).
+
     population_size = config.n_candidates if n_population is None else n_population
 
     rewards_so_far = reward_fn(y_all)
@@ -396,7 +386,7 @@ def _hydra_run_dir(path: Path) -> str:
 def gfn_train(config: ALConfig, models_dir: Path, log_dir: Path, total_steps: int) -> Path:
     log_dir = log_dir.resolve()
     _run("train.py", [
-        "env=plasma", "proxy=plasma",
+        "env=cplasma", "proxy=cplasma",
         f"proxy.models_path={models_dir}",
         f"proxy.n={config.proxy_model_name}",
         f"proxy.reward_fn={config.reward_fn_name}",
@@ -413,10 +403,7 @@ def gfn_train(config: ALConfig, models_dir: Path, log_dir: Path, total_steps: in
     return log_dir
 
 def gfn_resume(rundir: Path, total_steps: int) -> Path:
-    # config/resume.yaml has no gflownet/loss/policy config groups, so those
-    # cannot be overridden here: a resumed run keeps the config from its rundir.
     rundir = rundir.resolve()
-
     _run("resume.py", [
         f"rundir={rundir}",
         f"n_train_steps={total_steps}",
@@ -440,19 +427,11 @@ def gfn_sample(config: ALConfig, rundir: Path) -> pd.DataFrame:
         raise FileNotFoundError(f"No samples at {pkl}")
 
     data = pickle.load(open(pkl, "rb"))
-    env = _get_env()
-    rows = []
-    for state in data["x"]:
-        row = {}
-        offset = 0
-        for param_idx, p in enumerate(env):
-            choices = p.get_choices()
-            local_idx = state[param_idx] - offset
-            choice = choices[local_idx]
-            row[p.name] = choice if not isinstance(choice, tuple) else choice[0]
-            offset += len(choices)
-        rows.append(row)
-    return pd.DataFrame(rows)
+    from gflownet.envs.cplasma import ContinuousPlasma
+
+    env = ContinuousPlasma(parameters=_get_env())
+    states = env.states2proxy(data["x"])
+    return pd.DataFrame(states, columns=[p.name for p in env.parameters])
 
 
 # ---------------------------------------------------------------------------
@@ -499,9 +478,7 @@ def run_al_loop(
     out = _next_run_dir(config.output_dir)
     run_name = out.name
     out.mkdir(parents=True, exist_ok=True)
-    # Save the proxy under the run dir so each run keeps its own latest model
-    # (otherwise sequential/concurrent runs overwrite each other's proxy on
-    # disk). Both the metadata file and models_dir pick up the per-run path.
+    
     config.proxy_models_path = str(out / "proxy")
     logger = ALLogger(out / "al_metrics.csv")
     logger.save_metadata(config)
@@ -523,7 +500,7 @@ def run_al_loop(
         initial_X = _sanitize_features(initial_X)
 
     X_all, y_all = initial_X.copy(), initial_y.copy()
-    iteration_all = np.zeros(len(X_all), dtype=int)   # <-- add this: init pool = iteration 0
+    iteration_all = np.zeros(len(X_all), dtype=int)
     model = x_pipeline = y_scaler = None
     gfn_rundir = None
     gfn_phase_idx = -1
@@ -533,8 +510,6 @@ def run_al_loop(
     oracle_evals_total = len(X_all)
     cumulative_best_reward = float(reward_fn(y_all).max())
 
-    # Persist the initial VEM results + reward right away, so a crash before
-    # iteration 1 still leaves a usable dataset.csv behind.
     _full_dataset_df(X_all, y_all, iteration_all, reward_fn, run_name).to_csv(out / "dataset.csv", index=False)
 
     logger.log(0, n_samples=len(X_all),
@@ -602,10 +577,10 @@ def run_al_loop(
             raise ValueError(f"Unknown sampling_strategy: {current_strategy}")
         candidates = _sanitize_features(candidates)
 
-        # Score the sampled pool with the current proxy, then acquire the top subset
+        # Score the sampled pool with the current proxy, then use acquisition function
         y_pred = predict_with_model(model, candidates, x_pipeline, y_scaler)
         pred_rewards = reward_fn(y_pred)
-        selected = acquire(candidates, pred_rewards, config.n_candidates_per_iter,
+        selected = acquire(space, candidates, pred_rewards, config.n_candidates_per_iter,
                            config.acquisition, config.diverse_top_k_lambda, X_all)
 
         # Oracle evaluation
@@ -619,7 +594,6 @@ def run_al_loop(
         y_all = np.vstack([y_all, y_new])
         iteration_all = np.append(iteration_all, np.full(len(selected), it, dtype=int))
 
-        # Single, always-current dataset file: features + raw VEM outputs + reward.
         _full_dataset_df(X_all, y_all, iteration_all, reward_fn, run_name).to_csv(out / "dataset.csv", index=False)
 
         all_rewards = reward_fn(y_all)
