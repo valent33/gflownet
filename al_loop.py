@@ -99,6 +99,8 @@ class ALConfig:
     gfn_gflownet: str = "trajectorybalance"
     gfn_loss: str = "trajectorybalance"
     gfn_policy: str = "mlp_trajectorybalance"
+    gfn_extra_overrides: list = field(default_factory=list)
+    gfn_resume_steps: Optional[int] = None
     device: str = "cpu"
     proxy_models_path: str = "../Phase1/models/al"
     proxy_model_name: str = "XGBoost"  # stem used in proxy yaml (proxy.n)
@@ -491,6 +493,7 @@ def gfn_train(config: ALConfig, models_dir: Path, log_dir: Path, total_steps: in
         f"hydra.run.dir={_hydra_run_dir(log_dir)}",
         f"seed={config.seed}",
     ]
+    overrides.extend(list(config.gfn_extra_overrides))
     _run("train.py", overrides)
     return log_dir
 
@@ -606,7 +609,11 @@ def run_al_loop(
     gfn_rundir = None
     gfn_phase_idx = -1
     gfn_target_steps = config.gfn_n_train_steps
-    effective_resume_steps = max(1, config.gfn_n_train_steps // 5)
+    effective_resume_steps = (
+        config.gfn_resume_steps
+        if config.gfn_resume_steps is not None
+        else max(1, config.gfn_n_train_steps // 5)
+    )
     prev_strategy = None
     oracle_evals_total = len(X_all)
     cumulative_best_reward = float(reward_fn(y_all).max())
