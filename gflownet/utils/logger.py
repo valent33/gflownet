@@ -55,12 +55,41 @@ class Logger:
         context: str = "0",
         notes: str = None,
         entity: str = None,
+        group: str = None,
+        mode: str = None,
         progressbar: dict = {"skip": False, "n_iters_mean": 100},
         is_resumed: bool = False,
     ):
         self.config = config
         self.do = do
         self.do.times = self.do.times and self.do.online
+        self.context = context
+        self.progressbar = progressbar
+        self.loss_memory = []
+        self.lightweight = lightweight
+        self.debug = debug
+        self.is_resumed = is_resumed
+
+        # Log directory (created before wandb.init so wandb files stay inside logdir)
+        if "path" in logdir:
+            self.logdir = Path(logdir.path)
+        else:
+            self.logdir = Path(logdir.root)
+        if self.is_resumed:
+            if self.debug:
+                print(f"Run is resumed and will log into directory {self.logdir}")
+        elif not self.logdir.exists() or logdir.overwrite:
+            self.logdir.mkdir(parents=True, exist_ok=True)
+        else:
+            print(f"logdir {logdir} already exists! - Ending run...")
+            sys.exit(1)
+        # Checkpoints directory
+        self.ckpts_dir = self.logdir / logdir.ckpts
+        self.ckpts_dir.mkdir(parents=True, exist_ok=True)
+        # Data directory
+        self.datadir = self.logdir / "data"
+        self.datadir.mkdir(parents=True, exist_ok=True)
+
         slurm_job_id = os.environ.get("SLURM_JOB_ID")
 
         # Determine run name
@@ -81,66 +110,45 @@ class Logger:
             )
             if slurm_job_id:
                 wandb_config["slurm_job_id"] = slurm_job_id
+            init_kwargs = {
+                "project": project_name,
+                "entity": entity,
+                "group": group,
+                "dir": str(self.logdir),
+                "resume": "allow",
+            }
+            if mode is not None:
+                init_kwargs["mode"] = mode
             if run_id is not None:
                 # Resume run
-                self.run = self.wandb.init(
-                    id=run_id,
-                    project=project_name,
-                    entity=entity,
-                    resume="allow",
-                )
+                self.run = self.wandb.init(id=run_id, **init_kwargs)
             else:
                 self.run = self.wandb.init(
                     config=wandb_config,
-                    project=project_name,
-                    name=run_name,
+                    name=run_name.strip() or None,
                     notes=notes,
-                    entity=entity,
-                    resume="allow",
+                    **init_kwargs,
                 )
         else:
             self.wandb = None
             self.run = None
         self.add_tags(tags)
-        self.context = context
-        self.progressbar = progressbar
-        self.loss_memory = []
-        self.lightweight = lightweight
-        self.debug = debug
-        self.is_resumed = is_resumed
-        # Log directory
-        if "path" in logdir:
-            self.logdir = Path(logdir.path)
-        else:
-            self.logdir = Path(logdir.root)
-        if self.is_resumed:
-            if self.debug:
-                print(f"Run is resumed and will log into directory {self.logdir}")
-        elif not self.logdir.exists() or logdir.overwrite:
-            self.logdir.mkdir(parents=True, exist_ok=True)
-        else:
-            print(f"logdir {logdir} already exists! - Ending run...")
-            sys.exit(1)
-        # Checkpoints directory
-        self.ckpts_dir = self.logdir / logdir.ckpts
-        self.ckpts_dir.mkdir(parents=True, exist_ok=True)
-        # Data directory
-        self.datadir = self.logdir / "data"
-        self.datadir.mkdir(parents=True, exist_ok=True)
         # Write wandb URL
         self.write_url_file()
 
     def write_url_file(self):
-        if self.wandb is not None:
-            self.url = self.wandb.run.get_url()
+        if self.wandb is not None and self.run is not None:
+            self.url = getattr(self.run, "url", None)
+            if not self.url and hasattr(self.run, "get_url"):
+                self.url = self.run.get_url()
             if self.url:
                 with open(self.logdir / "wandb.url", "w") as f:
                     f.write(self.url + "\n")
 
     def add_tags(self, tags: list):
-        if not self.do.online:
+        if not self.do.online or self.run is None or not tags:
             return
-        self.run.tags = self.run.tags + tags
+        self.run.tags = tuple(self.run.tags or ()) + tuple(tags)
 
     def set_context(self, context: int):
         self.context = str(context)
@@ -185,11 +193,10 @@ class Logger:
             keys = [f"Figure {i} at step {step}" for i in range(len(figs))]
 
         for key, fig in zip(keys, figs):
-            if use_context:  # fixme
-                context = self.context + "/" + key
+            log_key = f"{self.context}/{key}" if use_context else key
             if fig is not None:
                 figimg = self.wandb.Image(fig)
-                self.wandb.log({key: figimg}, step)
+                self.wandb.log({log_key: figimg}, step=step)
 
         self.close_figs(figs)
 
@@ -197,6 +204,18 @@ class Logger:
         for fig in figs:
             if fig is not None:
                 plt.close(fig)
+
+    @staticmethod
+    def _to_scalar(val):
+        if torch.is_tensor(val):
+            return (
+                val.detach().item()
+                if val.numel() == 1
+                else float(val.detach().mean().item())
+            )
+        if isinstance(val, np.generic):
+            return val.item()
+        return val
 
     def log_rewards_and_scores(
         self,
@@ -228,18 +247,33 @@ class Logger:
         if not self.do.online:
             return
 
+        rew_arr = (
+            rewards.detach().cpu().numpy()
+            if torch.is_tensor(rewards)
+            else np.asarray(rewards, dtype=float)
+        )
+        logrew_arr = (
+            logrewards.detach().cpu().numpy()
+            if torch.is_tensor(logrewards)
+            else np.asarray(logrewards, dtype=float)
+        )
         metrics = {
-            f"{prefix} rewards mean": rewards.mean(),
-            f"{prefix} rewards max": rewards.max(),
-            f"{prefix} logrewards mean": logrewards.mean(),
-            f"{prefix} logrewards max": logrewards.max(),
+            f"{prefix} rewards mean": float(np.mean(rew_arr)),
+            f"{prefix} rewards max": float(np.max(rew_arr)),
+            f"{prefix} logrewards mean": float(np.mean(logrew_arr)),
+            f"{prefix} logrewards max": float(np.max(logrew_arr)),
         }
         if scores is not None:
+            sc_arr = (
+                scores.detach().cpu().numpy()
+                if torch.is_tensor(scores)
+                else np.asarray(scores, dtype=float)
+            )
             metrics.update(
                 {
-                    f"{prefix} scores mean": scores.mean(),
-                    f"{prefix} scores min": scores.min(),
-                    f"{prefix} scores max": scores.max(),
+                    f"{prefix} scores mean": float(np.mean(sc_arr)),
+                    f"{prefix} scores min": float(np.min(sc_arr)),
+                    f"{prefix} scores max": float(np.max(sc_arr)),
                 }
             )
 
@@ -248,7 +282,7 @@ class Logger:
     def log_metrics(
         self,
         metrics: dict,
-        step: int,
+        step: int = None,
         use_context: bool = True,
     ):
         """
@@ -263,22 +297,24 @@ class Logger:
         use_context : bool
             If True, prepend self.context + / to the key of the metric.
         """
-        if not self.do.online:
+        if not self.do.online or self.run is None:
             return
 
+        payload = {}
         for key, value in metrics.items():
-            # Append context
-            if use_context:
-                key = self.context + "/" + key
-
-            # Ignore if value is None
             if value is None:
                 continue
+            log_key = f"{self.context}/{key}" if use_context else key
+            payload[log_key] = self._to_scalar(value)
 
-            self.wandb.log({key: value}, step=step)
+        if payload:
+            if step is not None:
+                self.wandb.log(payload, step=step)
+            else:
+                self.wandb.log(payload)
 
     def log_summary(self, summary: dict):
-        if not self.do.online:
+        if not self.do.online or self.run is None:
             return
         self.run.summary.update(summary)
 
@@ -364,12 +400,13 @@ class Logger:
         }
         torch.save(checkpoint, ckpt_path)
 
-    def log_time(self, times: dict, use_context: bool):
+    def log_time(self, times: dict, use_context: bool, step: int = None):
         if self.do.times:
             times = {"time_{}".format(k): v for k, v in times.items()}
-            self.log_metrics(times, use_context=use_context)
+            self.log_metrics(times, step=step, use_context=use_context)
 
     def end(self):
-        if not self.do.online:
+        if not self.do.online or self.run is None:
             return
         self.wandb.finish()
+        self.run = None

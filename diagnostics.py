@@ -385,6 +385,119 @@ def _print_report(reports: list[dict]):
             print(f"Peaks [{Path(rep['rundir']).name}]: {peaks}")
 
 
+def log_diagnostics_to_wandb(
+    reports: list[dict],
+    project: str = "plasma-gflownet",
+    entity: Optional[str] = None,
+    group: str = "diagnostics",
+    mode: Optional[str] = None,
+    wandb_dir: Optional[Union[str, Path]] = None,
+) -> None:
+    """Log post-training diagnostics reports as a summary Table and metrics to W&B."""
+    import wandb
+
+    dir_path = Path(wandb_dir) if wandb_dir is not None else (GFN_DIR / "logs" / "wandb")
+    dir_path.mkdir(parents=True, exist_ok=True)
+
+    run_names = [Path(r["rundir"]).name for r in reports]
+    name = "diag_" + ("_".join(run_names[:3]) if len(run_names) <= 3 else f"{len(run_names)}_runs")
+    init_kwargs = {
+        "project": project,
+        "entity": entity,
+        "group": group,
+        "name": name,
+        "tags": ["diagnostics", *(r.get("env", "unknown") for r in reports[:3])],
+        "dir": str(dir_path),
+    }
+    if mode is not None:
+        init_kwargs["mode"] = mode
+
+    wb_run = wandb.init(**init_kwargs)
+    try:
+        columns = [
+            "run",
+            "env",
+            "reward_function",
+            "n_steps",
+            "loss_last_100",
+            "learned_logZ",
+            "mc_true_logZ",
+            "elbo_logZ",
+            "is_logZ",
+            "kl_estimate",
+            "ess_frac",
+            "tb_residual_mse",
+            "vem_mean",
+            "vem_max",
+            "gt_0.70",
+            "gt_0.85",
+            "pearson_r",
+            "spearman_rho",
+            *[f"peak_{pk}" for pk in PEAK_NAMES],
+        ]
+        table_rows = []
+        summary_metrics = {}
+        for rep in reports:
+            rname = Path(rep["rundir"]).name
+            tr = rep.get("training", {})
+            lz = rep["logz"]
+            sm = rep["samples"]
+            og = sm.get("oracle_gfn", {})
+            pc = sm.get("proxy_calibration", {})
+            pk = sm.get("peaks_gfn", {})
+            peak_counts = [pk.get(p, {}).get("count", None) for p in PEAK_NAMES]
+
+            table_rows.append(
+                [
+                    rname,
+                    rep.get("env"),
+                    rep.get("reward_function"),
+                    tr.get("n_steps"),
+                    tr.get("loss_last_100"),
+                    lz.get("learned_logZ"),
+                    lz.get("mc_true_logZ"),
+                    lz.get("elbo_logZ"),
+                    lz.get("is_logZ"),
+                    lz.get("kl_estimate"),
+                    lz.get("ess_frac"),
+                    lz.get("tb_residual_mse"),
+                    og.get("mean"),
+                    og.get("max"),
+                    og.get("gt_0.70"),
+                    og.get("gt_0.85"),
+                    pc.get("pearson_r"),
+                    pc.get("spearman_rho"),
+                    *peak_counts,
+                ]
+            )
+            flat = {
+                f"{rname}/learned_logZ": lz.get("learned_logZ"),
+                f"{rname}/mc_true_logZ": lz.get("mc_true_logZ"),
+                f"{rname}/kl_estimate": lz.get("kl_estimate"),
+                f"{rname}/ess_frac": lz.get("ess_frac"),
+                f"{rname}/tb_residual_mse": lz.get("tb_residual_mse"),
+                f"{rname}/vem_mean": og.get("mean"),
+                f"{rname}/vem_max": og.get("max"),
+                f"{rname}/gt_0.70": og.get("gt_0.70"),
+                f"{rname}/gt_0.85": og.get("gt_0.85"),
+                f"{rname}/pearson_r": pc.get("pearson_r"),
+                f"{rname}/spearman_rho": pc.get("spearman_rho"),
+            }
+            for p_name in PEAK_NAMES:
+                if p_name in pk:
+                    flat[f"{rname}/peak_{p_name}_count"] = pk[p_name].get("count")
+                    flat[f"{rname}/peak_{p_name}_gt0.65"] = pk[p_name].get("gt_0.65")
+            for k, v in flat.items():
+                if v is not None:
+                    summary_metrics[k] = v
+
+        wb_run.log({"diagnostics_summary": wandb.Table(columns=columns, data=table_rows)})
+        if summary_metrics:
+            wb_run.summary.update(summary_metrics)
+    finally:
+        wb_run.finish()
+
+
 def main():
     parser = argparse.ArgumentParser(description="Post-training GFlowNet diagnostics.")
     parser.add_argument(
@@ -400,6 +513,11 @@ def main():
     parser.add_argument("--no-oracle", action="store_true")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--out-json", type=str, default=None)
+    parser.add_argument("--wandb", action="store_true")
+    parser.add_argument("--wandb-project", type=str, default="plasma-gflownet")
+    parser.add_argument("--wandb-entity", type=str, default=None)
+    parser.add_argument("--wandb-group", type=str, default="diagnostics")
+    parser.add_argument("--wandb-mode", type=str, default=None)
     args = parser.parse_args()
 
     reports = [
@@ -418,6 +536,14 @@ def main():
     if args.out_json:
         Path(args.out_json).write_text(json.dumps(reports, indent=2), encoding="utf-8")
         print(f"\nSaved JSON report -> {args.out_json}")
+    if args.wandb:
+        log_diagnostics_to_wandb(
+            reports,
+            project=args.wandb_project,
+            entity=args.wandb_entity,
+            group=args.wandb_group,
+            mode=args.wandb_mode,
+        )
 
 
 if __name__ == "__main__":

@@ -137,6 +137,14 @@ class ALConfig:
     # Reproducibility
     seed: int = 33
 
+    # Weights & Biases (opt-in; inner GFN subprocesses remain offline by default)
+    use_wandb: bool = False
+    wandb_project: str = "plasma-gflownet"
+    wandb_entity: Optional[str] = None
+    wandb_group: Optional[str] = None
+    wandb_tags: list = field(default_factory=list)
+    wandb_mode: Optional[str] = None  # None | "online" | "offline" | "disabled"
+
 
 # ---------------------------------------------------------------------------
 # Baseline samplers
@@ -555,12 +563,57 @@ def gfn_sample(config: ALConfig, rundir: Path) -> pd.DataFrame:
 # Logger
 # ---------------------------------------------------------------------------
 
+def _schedule_label(sampling_strategy) -> str:
+    """Return a concise label describing a strategy string, dict, or phase list."""
+    if isinstance(sampling_strategy, str):
+        return sampling_strategy
+    if isinstance(sampling_strategy, dict):
+        return "_".join(f"{k}{v}" for k, v in sampling_strategy.items())
+    if isinstance(sampling_strategy, list):
+        parts = []
+        for entry in sampling_strategy:
+            if isinstance(entry, dict):
+                parts.extend(f"{k}{v}" for k, v in entry.items())
+            else:
+                parts.append(str(entry))
+        return "_".join(parts)
+    return str(sampling_strategy)
+
+
 class ALLogger:
-    def __init__(self, path: Path):
+    def __init__(
+        self,
+        path: Path,
+        config: Optional[ALConfig] = None,
+        run_name: Optional[str] = None,
+    ):
         self.path = path
         self.rows = []
         self.meta_path = path.with_name("al_config.json")
         path.parent.mkdir(parents=True, exist_ok=True)
+        self.wandb_run = None
+
+        if config is not None and config.use_wandb:
+            import wandb
+
+            sched_label = _schedule_label(config.sampling_strategy)
+            wandb_name = f"{run_name}_{sched_label}" if run_name else sched_label
+            tags = ["al", config.gfn_env, config.acquisition, *list(config.wandb_tags)]
+            init_kwargs = {
+                "project": config.wandb_project,
+                "entity": config.wandb_entity,
+                "group": config.wandb_group,
+                "name": wandb_name,
+                "tags": tags,
+                "config": asdict(config),
+                "dir": str(path.parent),
+            }
+            if config.wandb_mode is not None:
+                init_kwargs["mode"] = config.wandb_mode
+            try:
+                self.wandb_run = wandb.init(reinit="finish_previous", **init_kwargs)
+            except TypeError:
+                self.wandb_run = wandb.init(reinit=True, **init_kwargs)
 
     def save_metadata(self, config: ALConfig):
         with open(self.meta_path, "w", encoding="utf-8") as f:
@@ -574,6 +627,25 @@ class ALLogger:
             w = csv.DictWriter(f, fieldnames=keys, extrasaction="ignore")
             w.writeheader()
             w.writerows(self.rows)
+
+        if self.wandb_run is not None:
+            payload = {"iteration": it}
+            for k, v in kwargs.items():
+                if v is None or isinstance(v, bool):
+                    continue
+                if isinstance(v, (int, float, np.number)):
+                    val = float(v) if isinstance(v, (float, np.floating)) else int(v)
+                    if np.isfinite(val):
+                        payload[k] = val
+            self.wandb_run.log(payload, step=it)
+
+    def finish(self, summary: Optional[dict] = None):
+        if self.wandb_run is None:
+            return
+        if summary:
+            self.wandb_run.summary.update(summary)
+        self.wandb_run.finish()
+        self.wandb_run = None
 
 # ---------------------------------------------------------------------------
 # Main loop
@@ -599,7 +671,7 @@ def run_al_loop(
     # (otherwise sequential/concurrent runs overwrite each other's proxy on
     # disk). Both the metadata file and models_dir pick up the per-run path.
     config.proxy_models_path = str(out / "proxy")
-    logger = ALLogger(out / "al_metrics.csv")
+    logger = ALLogger(out / "al_metrics.csv", config=config, run_name=run_name)
     logger.save_metadata(config)
     models_dir = Path(config.proxy_models_path).resolve()
 
@@ -639,128 +711,140 @@ def run_al_loop(
     # iteration 1 still leaves a usable dataset.csv behind.
     _full_dataset_df(X_all, y_all, iteration_all, reward_fn, run_name).to_csv(out / "dataset.csv", index=False)
 
-    logger.log(0, n_samples=len(X_all),
-               oracle_evals_total=oracle_evals_total,
-               oracle_evals_this_iter=len(X_all),
-               best_reward_so_far=cumulative_best_reward,
-               mean_reward_so_far=float(reward_fn(y_all).mean()),
-               proxy_r2=None,
-               proxy_mae=None,
-               sampling_strategy="init")
+    try:
+        logger.log(0, n_samples=len(X_all),
+                   oracle_evals_total=oracle_evals_total,
+                   oracle_evals_this_iter=len(X_all),
+                   best_reward_so_far=cumulative_best_reward,
+                   mean_reward_so_far=float(reward_fn(y_all).mean()),
+                   proxy_r2=None,
+                   proxy_mae=None,
+                   sampling_strategy="init")
 
-    for it in range(1, n_iterations + 1):
-        t0 = time.time()
-        current_strategy = strategy_schedule[it - 1]
-        phase_changed = current_strategy != prev_strategy
-        prev_strategy = current_strategy
-        print(f"\n--- Iteration {it}/{n_iterations} ({current_strategy}) ---")
+        for it in range(1, n_iterations + 1):
+            t0 = time.time()
+            current_strategy = strategy_schedule[it - 1]
+            phase_changed = current_strategy != prev_strategy
+            prev_strategy = current_strategy
+            print(f"\n--- Iteration {it}/{n_iterations} ({current_strategy}) ---")
 
-        # Retrain ML
-        if model is None or (it - 1) % config.ml_retrain_every == 0:
-            print(f"  [ML] {config.ml_model_name} on {len(X_all)} samples")
-            df_y = pd.DataFrame(y_all)
-            X_for_ml = _sanitize_features(X_all)
-            result, _, x_pipeline, y_scaler = train_single_model(
-                X_for_ml,
-                df_y,
-                model_name=config.ml_model_name,
-                model_kwargs=config.ml_model_kwargs,
-                normalize=True,
-                save_model=False,
-            )
-            model = result["model"]
-            proxy_r2 = float(np.mean(result["r2"]))
-            proxy_mae = float(np.mean(result["mae"]))
-            _save_proxy_models(model, x_pipeline, y_scaler, models_dir, config.proxy_model_name)
-        else:
-            proxy_r2 = proxy_mae = None
-
-        # Sample candidates
-        gfn_logz = None
-        if current_strategy == "gflownet":
-            if phase_changed:
-                gfn_phase_idx += 1
-                gfn_rundir = out / f"gflownet_p{gfn_phase_idx}"
-                gfn_target_steps = config.gfn_n_train_steps
-                print(f"[GFN] Fresh phase {gfn_phase_idx} on {len(X_all)} samples (steps={gfn_target_steps})...")
-                gfn_train(config, models_dir, gfn_rundir, gfn_target_steps)
+            # Retrain ML
+            if model is None or (it - 1) % config.ml_retrain_every == 0:
+                print(f"  [ML] {config.ml_model_name} on {len(X_all)} samples")
+                df_y = pd.DataFrame(y_all)
+                X_for_ml = _sanitize_features(X_all)
+                result, _, x_pipeline, y_scaler = train_single_model(
+                    X_for_ml,
+                    df_y,
+                    model_name=config.ml_model_name,
+                    model_kwargs=config.ml_model_kwargs,
+                    normalize=True,
+                    save_model=False,
+                )
+                model = result["model"]
+                proxy_r2 = float(np.mean(result["r2"]))
+                proxy_mae = float(np.mean(result["mae"]))
+                _save_proxy_models(model, x_pipeline, y_scaler, models_dir, config.proxy_model_name)
             else:
-                print("[GFN] Resuming...")
-                gfn_target_steps += effective_resume_steps
-                gfn_resume(config, gfn_rundir, gfn_target_steps)
-            final_ckpt = gfn_rundir / "ckpts" / "final.ckpt"
-            if final_ckpt.exists():
-                ckpt = torch.load(final_ckpt, map_location="cpu", weights_only=False)
-                if "logZ" in ckpt and ckpt["logZ"] is not None:
-                    gfn_logz = float(ckpt["logZ"].sum().item())
-            candidates = gfn_sample(config, gfn_rundir)
-        elif current_strategy == "random":
-            candidates = space.sample_batch(config.n_candidates, strategy="random", seed=config.seed + it)
-        elif current_strategy == "lhs":
-            candidates = space.sample_batch(config.n_candidates, existing=X_all, strategy="latin_hypercube", seed=config.seed + it)
-        elif current_strategy == "grid":
-            candidates = space.sample_batch(config.n_candidates, existing=X_all, strategy="grid", seed=config.seed + it)
-        elif current_strategy == "gp":
-            print(f"  [GP] Fitting surrogate on {len(X_all)} samples, proposing pool...")
-            candidates = gp_propose(config, space, X_all, y_all, reward_fn, x_pipeline, seed=config.seed + it)
-        elif current_strategy == "genetic":
-            print(f"  [GA] Evolving population over {config.ga_generations} generations...")
-            candidates = genetic_propose(config, space, X_all, y_all, reward_fn, model, x_pipeline, y_scaler, seed=config.seed + it)
-        else:
-            raise ValueError(f"Unknown sampling_strategy: {current_strategy}")
-        candidates = _sanitize_features(candidates)
+                proxy_r2 = proxy_mae = None
 
-        # Score the sampled pool with the current proxy, then acquire the top subset
-        y_pred = predict_with_model(model, candidates, x_pipeline, y_scaler)
-        pred_rewards = reward_fn(y_pred)
-        selected = acquire(
-            candidates,
-            pred_rewards,
-            config.n_candidates_per_iter,
-            config.acquisition,
-            config.diverse_top_k_lambda,
-            X_all=X_all,
-            space=space,
-            x_pipeline=x_pipeline,
-            y_all=y_all,
-            reward_fn=reward_fn,
-            kappa=config.acq_kappa,
-            xi=config.acq_xi,
-            seed=config.seed + it,
+            # Sample candidates
+            gfn_logz = None
+            if current_strategy == "gflownet":
+                if phase_changed:
+                    gfn_phase_idx += 1
+                    gfn_rundir = out / f"gflownet_p{gfn_phase_idx}"
+                    gfn_target_steps = config.gfn_n_train_steps
+                    print(f"[GFN] Fresh phase {gfn_phase_idx} on {len(X_all)} samples (steps={gfn_target_steps})...")
+                    gfn_train(config, models_dir, gfn_rundir, gfn_target_steps)
+                else:
+                    print("[GFN] Resuming...")
+                    gfn_target_steps += effective_resume_steps
+                    gfn_resume(config, gfn_rundir, gfn_target_steps)
+                final_ckpt = gfn_rundir / "ckpts" / "final.ckpt"
+                if final_ckpt.exists():
+                    ckpt = torch.load(final_ckpt, map_location="cpu", weights_only=False)
+                    if "logZ" in ckpt and ckpt["logZ"] is not None:
+                        gfn_logz = float(ckpt["logZ"].sum().item())
+                candidates = gfn_sample(config, gfn_rundir)
+            elif current_strategy == "random":
+                candidates = space.sample_batch(config.n_candidates, strategy="random", seed=config.seed + it)
+            elif current_strategy == "lhs":
+                candidates = space.sample_batch(config.n_candidates, existing=X_all, strategy="latin_hypercube", seed=config.seed + it)
+            elif current_strategy == "grid":
+                candidates = space.sample_batch(config.n_candidates, existing=X_all, strategy="grid", seed=config.seed + it)
+            elif current_strategy == "gp":
+                print(f"  [GP] Fitting surrogate on {len(X_all)} samples, proposing pool...")
+                candidates = gp_propose(config, space, X_all, y_all, reward_fn, x_pipeline, seed=config.seed + it)
+            elif current_strategy == "genetic":
+                print(f"  [GA] Evolving population over {config.ga_generations} generations...")
+                candidates = genetic_propose(config, space, X_all, y_all, reward_fn, model, x_pipeline, y_scaler, seed=config.seed + it)
+            else:
+                raise ValueError(f"Unknown sampling_strategy: {current_strategy}")
+            candidates = _sanitize_features(candidates)
+
+            # Score the sampled pool with the current proxy, then acquire the top subset
+            y_pred = predict_with_model(model, candidates, x_pipeline, y_scaler)
+            pred_rewards = reward_fn(y_pred)
+            selected = acquire(
+                candidates,
+                pred_rewards,
+                config.n_candidates_per_iter,
+                config.acquisition,
+                config.diverse_top_k_lambda,
+                X_all=X_all,
+                space=space,
+                x_pipeline=x_pipeline,
+                y_all=y_all,
+                reward_fn=reward_fn,
+                kappa=config.acq_kappa,
+                xi=config.acq_xi,
+                seed=config.seed + it,
+            )
+
+            # Oracle evaluation
+            print(f"  [Oracle] Evaluating {len(selected)} candidates...")
+            y_new = oracle_fn(selected, space)
+            actual_rewards = reward_fn(y_new)
+            oracle_evals_total += len(selected)
+
+            # Update dataset
+            X_all = _sanitize_features(pd.concat([X_all, selected], ignore_index=True))
+            y_all = np.vstack([y_all, y_new])
+            iteration_all = np.append(iteration_all, np.full(len(selected), it, dtype=int))
+
+            # Single, always-current dataset file: features + raw VEM outputs + reward.
+            _full_dataset_df(X_all, y_all, iteration_all, reward_fn, run_name).to_csv(out / "dataset.csv", index=False)
+
+            all_rewards = reward_fn(y_all)
+            cumulative_best_reward = max(cumulative_best_reward, float(all_rewards.max()))
+            logger.log(it,
+                n_samples=len(X_all),
+                oracle_evals_total=oracle_evals_total,
+                oracle_evals_this_iter=len(selected),
+                best_reward_so_far=cumulative_best_reward,
+                mean_reward_so_far=float(all_rewards.mean()),
+                best_reward_this_iter=float(actual_rewards.max()),
+                mean_reward_this_iter=float(actual_rewards.mean()),
+                best_predicted_reward=float(pred_rewards.max()),
+                proxy_r2=proxy_r2,
+                proxy_mae=proxy_mae,
+                gfn_logZ=gfn_logz,
+                elapsed_sec=round(time.time() - t0, 1),
+                sampling_strategy=current_strategy,
+            )
+            print(f"  Best so far: {all_rewards.max():.4f} | This iter: {actual_rewards.max():.4f} | n={len(X_all)}")
+    finally:
+        final_rewards = reward_fn(y_all)
+        logger.finish(
+            summary={
+                "best_reward": float(final_rewards.max()),
+                "mean_reward": float(final_rewards.mean()),
+                "oracle_evals_total": int(oracle_evals_total),
+                "n_gt_0_70": int((final_rewards > 0.70).sum()),
+                "n_gt_0_85": int((final_rewards > 0.85).sum()),
+            }
         )
-
-        # Oracle evaluation
-        print(f"  [Oracle] Evaluating {len(selected)} candidates...")
-        y_new = oracle_fn(selected, space)
-        actual_rewards = reward_fn(y_new)
-        oracle_evals_total += len(selected)
-
-        # Update dataset
-        X_all = _sanitize_features(pd.concat([X_all, selected], ignore_index=True))
-        y_all = np.vstack([y_all, y_new])
-        iteration_all = np.append(iteration_all, np.full(len(selected), it, dtype=int))
-
-        # Single, always-current dataset file: features + raw VEM outputs + reward.
-        _full_dataset_df(X_all, y_all, iteration_all, reward_fn, run_name).to_csv(out / "dataset.csv", index=False)
-
-        all_rewards = reward_fn(y_all)
-        cumulative_best_reward = max(cumulative_best_reward, float(all_rewards.max()))
-        logger.log(it,
-            n_samples=len(X_all),
-            oracle_evals_total=oracle_evals_total,
-            oracle_evals_this_iter=len(selected),
-            best_reward_so_far=cumulative_best_reward,
-            mean_reward_so_far=float(all_rewards.mean()),
-            best_reward_this_iter=float(actual_rewards.max()),
-            mean_reward_this_iter=float(actual_rewards.mean()),
-            best_predicted_reward=float(pred_rewards.max()),
-            proxy_r2=proxy_r2,
-            proxy_mae=proxy_mae,
-            gfn_logZ=gfn_logz,
-            elapsed_sec=round(time.time() - t0, 1),
-            sampling_strategy=current_strategy,
-        )
-        print(f"  Best so far: {all_rewards.max():.4f} | This iter: {actual_rewards.max():.4f} | n={len(X_all)}")
 
     print(f"\nDone → {out}")
     print(f"Saved metrics → {out / 'al_metrics.csv'}")

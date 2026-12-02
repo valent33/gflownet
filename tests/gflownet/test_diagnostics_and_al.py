@@ -13,7 +13,11 @@ for _p in (GFN_ROOT, PHASE1_SRC):
 
 from VEM import TARGET_NAMES, oracle_fn
 from al_loop import ALConfig, acquire, run_al_loop
-from diagnostics import compute_logz_diagnostics, compute_sample_diagnostics
+from diagnostics import (
+    compute_logz_diagnostics,
+    compute_sample_diagnostics,
+    log_diagnostics_to_wandb,
+)
 from gflownet.envs.cplasma import ContinuousPlasma
 from gflownet.proxy.cplasma import ContinuousPlasmaRewardProxy
 from hydra import compose, initialize
@@ -180,3 +184,103 @@ def test__al_loop_and_post_sampling_end_to_end(tmp_path, monkeypatch):
         assert len(ev_df) == 10
         assert "reward" in ev_df.columns
         assert np.all(np.isfinite(ev_df["reward"].to_numpy()))
+
+
+def test__wandb_offline_integration(tmp_path, monkeypatch):
+    import torch
+    from omegaconf import OmegaConf
+    from gflownet.utils.logger import Logger
+
+    monkeypatch.chdir(GFN_ROOT)
+
+    # 1. Standalone Logger (wandb 0.27 compatibility + offline run dir)
+    gfn_logdir = tmp_path / "gfn_wb"
+    cfg_dict = OmegaConf.create(
+        {
+            "do": {"online": True, "times": True},
+            "project_name": "plasma-gflownet",
+            "logdir": {"path": str(gfn_logdir), "ckpts": "ckpts", "overwrite": True},
+            "lightweight": False,
+            "debug": False,
+        }
+    )
+    logger = Logger(
+        config=cfg_dict,
+        do=cfg_dict.do,
+        project_name="plasma-gflownet",
+        logdir=cfg_dict.logdir,
+        lightweight=False,
+        debug=False,
+        run_name="unit-test",
+        run_name_date=False,
+        run_name_job=False,
+        tags=["test-tag"],
+        mode="offline",
+    )
+    assert logger.run is not None
+    assert "test-tag" in logger.run.tags
+    logger.log_metrics({"Loss": torch.tensor(1.25), "empty": None}, step=1)
+    logger.log_rewards_and_scores(
+        torch.tensor([0.2, 0.8]),
+        torch.tensor([-1.6, -0.2]),
+        torch.tensor([0.3, 0.7]),
+        step=1,
+        prefix="Train",
+    )
+    logger.log_time({"iter": 0.05}, use_context=True, step=1)
+    logger.log_summary({"best": 0.8})
+    logger.end()
+    logger.end()  # idempotent
+    assert any((gfn_logdir / "wandb").glob("offline-run-*"))
+
+    # 2. AL loop with opt-in offline W&B
+    al_dir = tmp_path / "al"
+    al_cfg = ALConfig(
+        n_init=12,
+        sampling_strategy={"random": 2},
+        n_candidates=10,
+        n_candidates_per_iter=3,
+        use_wandb=True,
+        wandb_mode="offline",
+        output_dir=str(al_dir),
+        seed=7,
+    )
+    run_al_loop(al_cfg, reward_fn=reward_peak_new, oracle_fn=oracle_fn)
+    assert any((al_dir / "run_0" / "wandb").glob("offline-run-*"))
+
+    # 3. Diagnostics summary table logging in offline mode
+    diag_wb_dir = tmp_path / "diag_wb"
+    dummy_report = [
+        {
+            "rundir": str(gfn_logdir),
+            "env": "cplasma",
+            "reward_function": "exponential",
+            "training": {"n_steps": 100, "loss_last_100": 1.25},
+            "logz": {
+                "learned_logZ": 8.5,
+                "mc_true_logZ": 9.5,
+                "elbo_logZ": 8.4,
+                "is_logZ": 9.1,
+                "kl_estimate": 1.1,
+                "ess_frac": 0.35,
+                "tb_residual_mse": 1.05,
+            },
+            "samples": {
+                "oracle_gfn": {"mean": 0.7, "max": 0.99, "gt_0.70": 500, "gt_0.85": 300},
+                "proxy_calibration": {"pearson_r": 0.58, "spearman_rho": 0.51},
+                "peaks_gfn": {
+                    "GLOBAL": {"count": 800, "gt_0.65": 600},
+                    "trap": {"count": 100, "gt_0.65": 0},
+                    "local_A": {"count": 50, "gt_0.65": 2},
+                    "local_B": {"count": 30, "gt_0.65": 0},
+                    "1D_ridge": {"count": 20, "gt_0.65": 0},
+                },
+            },
+        }
+    ]
+    log_diagnostics_to_wandb(
+        dummy_report,
+        mode="offline",
+        wandb_dir=diag_wb_dir,
+    )
+    assert any((diag_wb_dir / "wandb").glob("offline-run-*"))
