@@ -7,4 +7,8 @@ models_path: ../Phase1/models_continuous
 
 n: 5000
 
+bootstrap_if_missing: true
+bootstrap_n: 5000
+bootstrap_seed: 33
+
 reward_fn: reward_peak_new

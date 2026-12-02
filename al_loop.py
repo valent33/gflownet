@@ -92,14 +92,31 @@ class ALConfig:
     # `gfn_gflownet` selects config/gflownet/<name>.yaml, the three must stay in sync.
     gfn_env: str = "cplasma"
     gfn_proxy: str = "cplasma"
-    gfn_reward_function: str = "identity"
-    gfn_reward_function_kwargs: dict = field(default_factory=dict)
-    gfn_n_train_steps: int = 500
-    gfn_batch_size: int = 10   # forward trajectories per training step (gflownet)
+    gfn_reward_function: str = "exponential"
+    gfn_reward_function_kwargs: dict = field(
+        default_factory=lambda: {"alpha": 1.0, "beta": 10.5}
+    )
+    gfn_n_train_steps: int = 1500
+    gfn_batch_size: int = 32   # forward trajectories per training step (gflownet)
     gfn_gflownet: str = "trajectorybalance"
     gfn_loss: str = "trajectorybalance"
     gfn_policy: str = "mlp_trajectorybalance"
-    gfn_extra_overrides: list = field(default_factory=list)
+    gfn_extra_overrides: list = field(
+        default_factory=lambda: [
+            "env.n_comp=5",
+            "policy.forward.n_hid=128",
+            "policy.forward.n_layers=3",
+            "policy.backward.shared_weights=False",
+            "+policy.backward.type=mlp",
+            "+policy.backward.n_hid=128",
+            "+policy.backward.n_layers=3",
+            "gflownet.random_action_prob=0.1",
+            "gflownet.optimizer.lr=0.0005",
+            "gflownet.optimizer.lr_z_mult=100",
+            "buffer.replay_capacity=0",
+            "gflownet.optimizer.batch_size.backward_replay=0",
+        ]
+    )
     gfn_resume_steps: Optional[int] = None
     device: str = "cpu"
     proxy_models_path: str = "../Phase1/models/al"
@@ -612,7 +629,7 @@ def run_al_loop(
     effective_resume_steps = (
         config.gfn_resume_steps
         if config.gfn_resume_steps is not None
-        else max(1, config.gfn_n_train_steps // 5)
+        else max(1, config.gfn_n_train_steps // 4)
     )
     prev_strategy = None
     oracle_evals_total = len(X_all)

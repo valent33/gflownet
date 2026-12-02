@@ -8,7 +8,7 @@ continuous: True
 # Minimum increment per step in [0, 1]
 min_incr: 0.1
 # Number of Beta mixture components
-n_comp: 2
+n_comp: 5
 # Boundary clamping constants
 kappa: 1e-3
 epsilon: 1e-6

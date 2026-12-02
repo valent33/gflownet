@@ -54,7 +54,11 @@ def discover_runs(results_dir: Path):
             # Directory mid-write (grid search still running) -- skip this
             # refresh cycle, it'll pick itself up on the next tick.
             continue
-        if df.empty or "oracle_evals_total" not in df.columns:
+        if (
+            df.empty
+            or "oracle_evals_total" not in df.columns
+            or "best_reward_so_far" not in df.columns
+        ):
             continue
         runs.append({
             "name": run_dir.name,
@@ -65,9 +69,27 @@ def discover_runs(results_dir: Path):
     return runs
 
 
+def _strategy_names(sampling_strategy):
+    if isinstance(sampling_strategy, str):
+        return [sampling_strategy]
+    if isinstance(sampling_strategy, dict):
+        return list(sampling_strategy)
+    if isinstance(sampling_strategy, list):
+        return [
+            name
+            for phase in sampling_strategy
+            for name in (
+                [phase] if isinstance(phase, str)
+                else phase.keys() if isinstance(phase, dict)
+                else []
+            )
+        ]
+    return []
+
+
 def build_figure(runs, strategies_selected, highlight_n=3):
     """
-    Two stacked subplots: mean_reward_so_far (top), best_reward_so_far
+    Build a figure with two stacked subplots: mean_reward_this_iteration (top), best_reward_so_far
     (bottom), both vs oracle_evals_total. All runs draw at low opacity;
     the `highlight_n` most recently modified runs draw at high opacity
     with their own legend entry (older runs of the same strategy share
@@ -75,11 +97,15 @@ def build_figure(runs, strategies_selected, highlight_n=3):
     """
     fig = make_subplots(
         rows=2, cols=1, shared_xaxes=True,
-        subplot_titles=("Mean reward so far", "Best reward so far"),
+        subplot_titles=("Mean reward this iteration", "Best reward so far"),
         vertical_spacing=0.1,
     )
 
-    filtered = [r for r in runs if r["config"].get("sampling_strategy") in strategies_selected]
+    filtered = [
+        r for r in runs
+        if set(_strategy_names(r["config"].get("sampling_strategy", [])))
+        & set(strategies_selected)
+    ]
     filtered.sort(key=lambda r: r["mtime"])
     highlight_names = {r["name"] for r in filtered[-highlight_n:]} if highlight_n > 0 else set()
 
@@ -87,8 +113,13 @@ def build_figure(runs, strategies_selected, highlight_n=3):
 
     for r in filtered:
         df = r["df"]
-        strategy = r["config"].get("sampling_strategy", "unknown")
-        color = STRATEGY_COLORS.get(strategy, DEFAULT_COLOR)
+        strategy_names = _strategy_names(r["config"].get("sampling_strategy", []))
+        strategy = " + ".join(strategy_names) or "unknown"
+        color = (
+            STRATEGY_COLORS[strategy_names[0]]
+            if len(strategy_names) == 1 and strategy_names[0] in STRATEGY_COLORS
+            else DEFAULT_COLOR
+        )
         is_highlighted = r["name"] in highlight_names
         opacity = HIGH_OPACITY if is_highlighted else LOW_OPACITY
 
@@ -108,16 +139,17 @@ def build_figure(runs, strategies_selected, highlight_n=3):
             "oracle_evals=%{x}<br>reward=%{y:.4f}<extra></extra>"
         )
 
-        fig.add_trace(go.Scatter(
-            x=df["oracle_evals_total"], y=df["mean_reward_so_far"],
-            mode="lines+markers" if is_highlighted else "lines",
-            line=dict(color=color, width=2.5 if is_highlighted else 1),
-            opacity=opacity,
-            name=legend_label,
-            legendgroup=f"{strategy}-{'hi' if is_highlighted else 'lo'}",
-            showlegend=show_legend,
-            hovertemplate=hover,
-        ), row=1, col=1)
+        if "mean_reward_this_iter" in df.columns:
+            fig.add_trace(go.Scatter(
+                x=df["oracle_evals_total"], y=df["mean_reward_this_iter"],
+                mode="lines+markers" if is_highlighted else "lines",
+                line=dict(color=color, width=2.5 if is_highlighted else 1),
+                opacity=opacity,
+                name=legend_label,
+                legendgroup=f"{strategy}-{'hi' if is_highlighted else 'lo'}",
+                showlegend=show_legend,
+                hovertemplate=hover,
+            ), row=1, col=1)
 
         fig.add_trace(go.Scatter(
             x=df["oracle_evals_total"], y=df["best_reward_so_far"],
@@ -131,7 +163,7 @@ def build_figure(runs, strategies_selected, highlight_n=3):
         ), row=2, col=1)
 
     fig.update_xaxes(title_text="Cumulative oracle calls", row=2, col=1)
-    fig.update_yaxes(title_text="Mean reward", row=1, col=1)
+    fig.update_yaxes(title_text="Mean reward this iteration", row=1, col=1)
     fig.update_yaxes(title_text="Best reward", row=2, col=1)
     fig.update_layout(
         template="plotly_white",
