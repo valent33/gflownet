@@ -398,3 +398,16 @@ their analysis.
   visualizing active-learning and sampling results.
 - [`post_sampling.py`](post_sampling.py) — Provides 
   post-sampling analysis fonctions for each exploration strategies (AI generated).
+
+### Standalone beta-sweep & diagnostics
+
+- [`run_beta_sweep.py`](run_beta_sweep.py) — Runs the standalone `ContinuousPlasma` inverse-temperature (`beta`) and replay ablation sweep (`identity` and `exponential` rewards with `beta` in `{8, 9.5, 10.5, 12, 16}`) and evaluates checkpoints with `diagnostics.py`.
+- [`diagnostics.py`](diagnostics.py) — Computes partition-function convergence (`logZ` vs. Monte Carlo `logZ`, KL, ESS, TB residual) and VEM oracle/peak-capture metrics.
+
+Quick start (from `PhD/gflownet`):
+
+```bash
+python run_beta_sweep.py --list          # inspect presets
+python run_beta_sweep.py --only exp_b10_5_noreplay
+python run_beta_sweep.py                 # run full sweep + diagnostics JSON
+```

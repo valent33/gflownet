@@ -230,6 +230,11 @@ def main():
     parser.add_argument("--only", type=str, default=None, help="filter by sampling_strategy")
     parser.add_argument("--seed", type=int, default=None, help="run only this seed")
     parser.add_argument("--output-dir", type=str, default=FIXED_CONFIG["output_dir"])
+    parser.add_argument("--wandb", action="store_true", help="enable Weights & Biases logging")
+    parser.add_argument("--wandb-project", type=str, default="plasma-gflownet")
+    parser.add_argument("--wandb-entity", type=str, default=None)
+    parser.add_argument("--wandb-group", type=str, default=None)
+    parser.add_argument("--wandb-mode", type=str, default=None)
     args = parser.parse_args()
 
     # write txt file with the grid search settings
@@ -250,6 +255,17 @@ def main():
         combos = [c for c in combos if c["sampling_strategy"] == args.only]
     if args.seed is not None:
         combos = [c for c in combos if c["seed"] == args.seed]
+
+    wandb_group = args.wandb_group or (Path(args.output_dir).name if args.wandb else None)
+    if args.wandb or args.output_dir != FIXED_CONFIG["output_dir"]:
+        for c in combos:
+            c["output_dir"] = args.output_dir
+            if args.wandb:
+                c["use_wandb"] = True
+                c["wandb_project"] = args.wandb_project
+                c["wandb_entity"] = args.wandb_entity
+                c["wandb_group"] = wandb_group
+                c["wandb_mode"] = args.wandb_mode
 
     total = len(combos)
     print(f"{total} combinations to run")

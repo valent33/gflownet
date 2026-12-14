@@ -4,7 +4,9 @@ do:
   online: False
   times: False
 
-project_name: "GFlowNet"
+project_name: "plasma-gflownet"
+group: null
+mode: null # null | "online" | "offline" | "disabled"
 
 # Log dir
 logdir:
